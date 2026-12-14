@@ -101,7 +101,13 @@ class AiChatbotService {
                 messages.push({ role: 'user', content: userText.trim() });
             }
 
-            const endpoint = `${settings.apiBaseUrl.replace(/\/$/, '')}/chat/completions`;
+            const { validateAndPinUrl } = require('./webhook');
+            // This is the live auto-reply path and apiBaseUrl is admin
+            // configurable, so it needs the same guard as the test playground.
+            const { url: safeBaseUrl, config: pinnedConfig } =
+                await validateAndPinUrl(settings.apiBaseUrl, 'API base URL');
+
+            const endpoint = `${safeBaseUrl.replace(/\/$/, '')}/chat/completions`;
 
             const response = await axios.post(
                 endpoint,
@@ -116,7 +122,8 @@ class AiChatbotService {
                         'Authorization': `Bearer ${settings.apiKey}`,
                         'Content-Type': 'application/json'
                     },
-                    timeout: 15000
+                    timeout: 15000,
+                    ...pinnedConfig
                 }
             );
 
@@ -143,10 +150,14 @@ class AiChatbotService {
             throw new Error('API Key is required to test the AI sandbox.');
         }
 
-        const { validateExternalUrl } = require('./webhook');
-        await validateExternalUrl(baseUrlToUse);
+        const { validateAndPinUrl } = require('./webhook');
+        // Validate + pin: the request must connect to the address that was
+        // checked, otherwise DNS could be rebound to an internal host after
+        // validation (check-then-use gap).
+        const { url: safeBaseUrl, config: pinnedConfig } =
+            await validateAndPinUrl(baseUrlToUse, 'API base URL');
 
-        const endpoint = `${baseUrlToUse.replace(/\/$/, '')}/chat/completions`;
+        const endpoint = `${safeBaseUrl.replace(/\/$/, '')}/chat/completions`;
 
         const response = await axios.post(
             endpoint,
@@ -164,7 +175,8 @@ class AiChatbotService {
                     'Authorization': `Bearer ${keyToUse}`,
                     'Content-Type': 'application/json'
                 },
-                timeout: 15000
+                timeout: 15000,
+                ...pinnedConfig
             }
         );
 

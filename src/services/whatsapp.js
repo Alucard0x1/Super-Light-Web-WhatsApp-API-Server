@@ -350,6 +350,16 @@ async function connectImpl(sessionId, onUpdate, onMessage) {
                 });
 
                 mediaUrl = `/media/${localFileName}`;
+
+                // Record which session owns this file so GET /media/<name> can be
+                // authorised per file. A failure here must not drop the message,
+                // so it is logged and swallowed (the file stays admin-only).
+                try {
+                    const MediaObject = require('../models/MediaObject');
+                    MediaObject.register(localFileName, { sessionId, source: 'chat-download' });
+                } catch (regErr) {
+                    console.error('[WhatsApp] Media ownership registration failed:', regErr.message);
+                }
             } catch (mediaErr) {
                 console.error(`[WhatsApp] Media download failed for msg ${msg.key.id}:`, mediaErr.message);
                 // Remove any partial/oversized file so the disk is not filled.

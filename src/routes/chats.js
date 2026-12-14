@@ -8,36 +8,28 @@ const path = require('path');
 const fs = require('fs');
 const ChatMessage = require('../models/ChatMessage');
 const Session = require('../models/Session');
-const User = require('../models/User');
 const whatsappService = require('../services/whatsapp');
 const response = require('../utils/response');
+const { resolvePrincipal } = require('../middleware/auth');
 
 const mediaDir = path.join(__dirname, '../../media');
 
 function authenticateChat(req, res, next) {
-    if (req.session && req.session.adminAuthed) {
-        if (req.session.userId !== 'legacy-admin' && req.session.userEmail) {
-            const user = User.findByEmail(req.session.userEmail);
-            if (!user || !user.is_active) {
-                return response.unauthorized(res, 'Login required');
-            }
-        }
-        req.currentUser = { email: req.session.userEmail, role: req.session.userRole };
-        return next();
+    // Shared resolver, so chat access agrees with the dashboard middleware, the
+    // API router and the media route. It also rejects a session that claims
+    // adminAuthed with no identity, which this copy used to let through.
+    const principal = resolvePrincipal(req);
+    if (!principal) {
+        return response.unauthorized(res, 'Authentication required');
     }
 
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-    if (token) {
-        const sessionRecord = Session.findByToken(token);
-        if (sessionRecord) {
-            req.apiSessionId = sessionRecord.id;
-            req.currentUser = { email: sessionRecord.owner_email, role: 'user' };
-            return next();
-        }
+    req.principal = principal;
+    req.currentUser = { email: principal.email, role: principal.role };
+    if (principal.sessionId) {
+        req.apiSessionId = principal.sessionId;
     }
 
-    return response.unauthorized(res, 'Authentication required');
+    return next();
 }
 
 function canAccessSession(req, sessionId) {

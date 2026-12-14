@@ -17,6 +17,8 @@ const {
     removeWebhookUrl
 } = require('../services/webhook');
 const { isValidId, sanitizeId, isValidPhoneNumber } = require('../utils/validation');
+const { resolvePrincipal } = require('../middleware/auth');
+const { safeCompare } = require('../utils/crypto');
 // Security: CSRF is handled at the server level via same-origin validation (see index.js)
 
 // Multer setup for file uploads with security validation
@@ -134,7 +136,17 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
 
     router.use(apiLimiter);
 
-    const validateToken = (req, res, next) => {
+    // Builds a bearer-token guard for ONE specific session scope.
+    //
+    // A token is only ever valid for the session it was issued for. The previous
+    // implementation fell back to "any known token is valid" whenever it could
+    // not resolve a session id, which let one tenant's token act on another
+    // tenant's session (read another session's groups, delete another session).
+    // There is deliberately no wildcard branch here.
+    //
+    // `getSessionId(req)` MUST return the same session id that the route handler
+    // will act on, so the token is checked against the session actually affected.
+    const checkSessionToken = (getSessionId) => (req, res, next) => {
         const authHeader = req.headers['authorization'];
         const token = authHeader && authHeader.split(' ')[1];
 
@@ -142,46 +154,52 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
             return res.status(401).json({ status: 'error', message: 'No token provided' });
         }
 
-        const sessionId = req.query.sessionId || req.body.sessionId || req.params.sessionId;
+        const sessionId = getSessionId(req);
+
         if (sessionId && !isValidId(sessionId)) {
             return res.status(400).json({ status: 'error', message: 'Invalid session ID format' });
         }
 
-        if (sessionId) {
-            const expectedToken = sessionTokens.get(sessionId);
-            if (expectedToken && token === expectedToken) {
-                return next();
-            }
+        // Deny by default: an unresolvable scope is a denial, never a wildcard.
+        if (!sessionId) {
+            return res.status(400).json({ status: 'error', message: 'sessionId is required' });
         }
 
-        const isAnyTokenValid = Array.from(sessionTokens.values()).includes(token);
-        if (isAnyTokenValid) {
-            if (sessionId) {
-                return res.status(403).json({ status: 'error', message: `Invalid token for session ${sessionId}` });
-            }
+        const expectedToken = sessionTokens.get(sessionId);
+        if (expectedToken && safeCompare(token, expectedToken)) {
             return next();
         }
 
-        return res.status(403).json({ status: 'error', message: 'Invalid token' });
+        return res.status(403).json({ status: 'error', message: `Invalid token for session ${sessionId}` });
     };
 
-    // Resolve the authenticated dashboard user, re-syncing role/status from the
-    // users table so demotions and deactivations take effect immediately.
-    // Legacy admin sessions (env password) are exempt from the DB check.
+    // Scope carried as a request field: `?sessionId=` in the query, or
+    // `sessionId` in a parsed JSON body.
+    const validateToken = checkSessionToken(req =>
+        (req.query && req.query.sessionId) || (req.body && req.body.sessionId) || null
+    );
+
+    // Scope taken strictly from the URL path.
+    //
+    // NOTE: `req.params` is EMPTY inside middleware registered with
+    // `router.use()` — it is only populated once a route layer matches. A route
+    // addressed by a path parameter must therefore apply this guard INLINE in
+    // its own route chain. The path value is authoritative: it is not
+    // overridable by a self-referencing `?sessionId=` query parameter.
+    const validateTokenForParam = paramName => checkSessionToken(req =>
+        (req.params && req.params[paramName]) || null
+    );
+
+    // Resolve the authenticated dashboard user via the SHARED resolver, so this
+    // router and the dashboard middleware cannot disagree about who is
+    // authenticated. Previously this copy crashed (undefined bind parameter) on
+    // a session that middleware/auth.js was letting through.
     const resolveCurrentUser = (req) => {
-        if (!req.session || !req.session.adminAuthed) return null;
-        if (req.session.userId !== 'legacy-admin') {
-            const user = User.findByEmail(req.session.userEmail);
-            if (!user || !user.is_active) return null;
-            if (user.role !== req.session.userRole) {
-                req.session.userRole = user.role;
-                req.session.save(() => { });
-            }
-        }
-        return {
-            email: req.session.userEmail,
-            role: req.session.userRole
-        };
+        const principal = resolvePrincipal(req);
+        // Only dashboard sessions count as "current user" here; a session bearer
+        // token is handled by validateToken on the routes that accept one.
+        if (!principal || principal.sessionId) return null;
+        return { email: principal.email, role: principal.role };
     };
 
     // Unprotected routes
@@ -208,7 +226,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
                 });
             }
 
-            if (masterKey !== requiredMasterKey) {
+            if (!safeCompare(masterKey, requiredMasterKey)) {
                 log('Unauthorized session creation attempt', 'SYSTEM', {
                     event: 'auth-failed',
                     endpoint: req.originalUrl,
@@ -1006,23 +1024,29 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
         res.send(csv);
     });
 
-    router.post('/campaigns/preview-csv', checkCampaignAccess, upload.single('file'), (req, res) => {
+    router.post('/campaigns/preview-csv', checkCampaignAccess, upload.single('file'), async (req, res) => {
         if (!req.file) {
             return res.status(400).json({ status: 'error', message: 'No file uploaded' });
         }
 
         try {
-            const csvContent = fs.readFileSync(req.file.path, 'utf-8');
+            // Async read: a CSV upload may be up to 25MB, and readFileSync would
+            // block the event loop for the whole read.
+            const csvContent = await fs.promises.readFile(req.file.path, 'utf-8');
             const result = campaignManager.parseCSV(csvContent);
 
             // Clean up uploaded file
-            fs.unlinkSync(req.file.path);
+            await fs.promises.unlink(req.file.path);
 
             res.json(result);
         } catch (error) {
             // Clean up uploaded file
-            if (req.file && fs.existsSync(req.file.path)) {
-                fs.unlinkSync(req.file.path);
+            try {
+                if (req.file && fs.existsSync(req.file.path)) {
+                    await fs.promises.unlink(req.file.path);
+                }
+            } catch (cleanupErr) {
+                console.error('[API] Failed to remove temp upload:', cleanupErr.message);
             }
             res.status(400).json({ status: 'error', message: error.message });
         }
@@ -1352,6 +1376,18 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
             const finalName = `${req.file.filename}${detected.extension}`;
             fs.renameSync(req.file.path, path.join(mediaDir, finalName));
 
+            // Record ownership so GET /media/<name> can be authorised per file
+            // instead of trusting any authenticated caller that knows the name.
+            const MediaObject = require('../models/MediaObject');
+            const SessionModel = require('../models/Session');
+            const bearerToken = (req.headers['authorization'] || '').split(' ')[1];
+            const tokenSession = bearerToken ? SessionModel.findByToken(bearerToken) : null;
+            MediaObject.register(finalName, {
+                ownerEmail: currentUser ? currentUser.email : (tokenSession ? tokenSession.owner_email : null),
+                sessionId: tokenSession ? tokenSession.id : null,
+                source: 'upload'
+            });
+
             const mediaId = finalName;
             log('File uploaded', mediaId, { event: 'file-uploaded', mediaId });
             res.status(201).json({
@@ -1369,10 +1405,14 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
         }
     });
 
-    // All routes below this are protected by token
-    router.use(validateToken);
-
-    router.delete('/sessions/:sessionId', async (req, res) => {
+    // Every route below acts on a specific session, so each names its token
+    // guard EXPLICITLY in its own route chain:
+    //   - validateTokenForParam('...') for routes addressed by a path parameter
+    //     (a blanket router.use() guard cannot see path params)
+    //   - validateToken for routes carrying the session id in query/body
+    // Do NOT reintroduce a router.use(validateToken) blanket here: it cannot
+    // scope a path-param route and would silently re-open cross-tenant access.
+    router.delete('/sessions/:sessionId', validateTokenForParam('sessionId'), async (req, res) => {
         log('API request', 'SYSTEM', { event: 'api-request', method: req.method, endpoint: req.originalUrl, params: req.params });
         const { sessionId } = req.params;
 
@@ -1423,7 +1463,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
     }
 
     // Webhook setup endpoint (persisted in the database, SSRF-guarded)
-    router.post('/webhook', async (req, res) => {
+    router.post('/webhook', validateToken, async (req, res) => {
         log('API request', 'SYSTEM', { event: 'api-request', method: req.method, endpoint: req.originalUrl, body: req.body });
         const { url, sessionId } = req.body;
         if (!url || !sessionId) {
@@ -1445,7 +1485,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
     });
 
     // Add GET and DELETE endpoints for webhook management
-    router.get('/webhook', (req, res) => {
+    router.get('/webhook', validateToken, (req, res) => {
         const { sessionId } = req.query;
         if (!sessionId) {
             return res.status(400).json({ status: 'error', message: 'sessionId is required.' });
@@ -1454,7 +1494,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
         res.status(200).json({ status: 'success', sessionId, url });
     });
 
-    router.delete('/webhook', (req, res) => {
+    router.delete('/webhook', validateToken, (req, res) => {
         const { sessionId } = req.body;
         if (!sessionId) {
             return res.status(400).json({ status: 'error', message: 'sessionId is required.' });
@@ -1465,7 +1505,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
     });
 
     // Main message sending endpoint
-    router.post('/messages', async (req, res) => {
+    router.post('/messages', validateToken, async (req, res) => {
         log('API request', 'SYSTEM', { event: 'api-request', method: req.method, endpoint: req.originalUrl, query: req.query });
         const { sessionId } = req.query;
         if (!sessionId) {
@@ -1630,7 +1670,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
         res.status(200).json(results);
     });
 
-    router.delete('/message', async (req, res) => {
+    router.delete('/message', validateToken, async (req, res) => {
         log('API request', 'SYSTEM', { event: 'api-request', method: req.method, endpoint: req.originalUrl, body: req.body });
         const { sessionId, messageId, remoteJid } = req.body;
 
@@ -1663,7 +1703,7 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
     });
 
     // Group Scraper Endpoint: GET /api/v1/sessions/:id/groups
-    router.get('/sessions/:id/groups', async (req, res) => {
+    router.get('/sessions/:id/groups', validateTokenForParam('id'), async (req, res) => {
         try {
             const whatsappService = require('../services/whatsapp');
             const sessionId = req.params.id;
@@ -1690,6 +1730,21 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
         legacyHeaders: false,
         validate: { trustProxy: false }
     });
+
+    // POST /legacy/message falls back to this session when the caller omits
+    // sessionId, so the token guard must scope against the SAME session the
+    // handler will act on (otherwise the guard and the handler disagree).
+    const LEGACY_DEFAULT_SESSION_ID = 'putra';
+    const validateLegacyMessageToken = checkSessionToken(req =>
+        (req.body && req.body.sessionId) || LEGACY_DEFAULT_SESSION_ID
+    );
+
+    // Form fields for the legacy form-data endpoint. Parsed BEFORE the token
+    // guard because the guard needs `sessionId` out of the body; bounded so an
+    // unauthenticated caller cannot use this parser as a memory amplifier.
+    const legacyFormFields = multer({
+        limits: { fieldSize: 64 * 1024, fields: 20, files: 0 }
+    }).none();
 
     // Legacy JSON endpoint: POST /legacy/send-message
     router.post('/legacy/send-message', legacyLimiter, validateToken, express.json(), async (req, res) => {
@@ -1723,9 +1778,11 @@ function initializeApi(sessions, sessionTokens, createSession, getSessionsDetail
     });
 
     // Legacy form-data endpoint: POST /legacy/message
-    router.post('/legacy/message', legacyLimiter, validateToken, multer().none(), async (req, res) => {
+    // Fields are parsed first (bounded) so the token guard can scope against the
+    // session this handler will actually use, including its 'putra' default.
+    router.post('/legacy/message', legacyLimiter, legacyFormFields, validateLegacyMessageToken, async (req, res) => {
         const { phone, message, sessionId } = req.body;
-        const targetSessionId = sessionId || 'putra';
+        const targetSessionId = sessionId || LEGACY_DEFAULT_SESSION_ID;
 
         if (!phone || !message) {
             return res.status(400).json({ status: 'error', message: 'phone and message are required.' });

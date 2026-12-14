@@ -18,13 +18,17 @@ const V2_PREFIX = 'v2:';
 
 /**
  * Derive a 32-byte key from the configured 64-hex-char key.
- * Throws instead of silently truncating/accepting bad keys.
+ *
+ * The key must be EXACTLY 64 hex characters. It used to accept anything longer
+ * and silently use only the first 64 characters, so a 128-char key gave the
+ * operator half the entropy they thought they had (and two different long keys
+ * sharing a 64-char prefix produced the same ciphertext key).
  */
 function getKey(encryptionKey) {
     if (!isValidKey(encryptionKey)) {
-        throw new Error('Invalid encryption key: expected 64 hexadecimal characters');
+        throw new Error('Invalid encryption key: expected exactly 64 hexadecimal characters');
     }
-    return Buffer.from(encryptionKey.slice(0, 64), 'hex');
+    return Buffer.from(encryptionKey, 'hex');
 }
 
 /**
@@ -94,17 +98,39 @@ function generateKey() {
 }
 
 /**
- * Validate encryption key format
+ * Validate encryption key format: exactly 64 hex characters (32 bytes).
+ * Longer keys are rejected rather than truncated, so the effective key is never
+ * weaker than the configured one.
  * @param {string} key - Key to validate
  * @returns {boolean} - True if valid
  */
 function isValidKey(key) {
-    return typeof key === 'string' && key.length >= 64 && /^[0-9a-fA-F]{64}$/.test(key.slice(0, 64));
+    return typeof key === 'string' && /^[0-9a-fA-F]{64}$/.test(key);
+}
+
+/**
+ * Constant-time comparison for secrets (tokens, API keys).
+ *
+ * A plain `===` on a secret leaks how many leading characters matched through
+ * response timing. Token lengths here are fixed, so returning early on a length
+ * mismatch reveals nothing useful.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function safeCompare(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
 }
 
 module.exports = {
     encrypt,
     decrypt,
     generateKey,
-    isValidKey
+    isValidKey,
+    safeCompare
 };

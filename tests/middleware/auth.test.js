@@ -1,9 +1,18 @@
 /**
  * Authentication Middleware Unit Tests
+ *
+ * resolvePrincipal() is the single source of truth for request identity, so
+ * these tests also pin the hardened contract: a session that claims
+ * adminAuthed WITHOUT an identity (no userEmail, and not the legacy env-password
+ * admin) is rejected. That case used to be let straight through.
  */
 
 jest.mock('../../src/models/User', () => ({
     findByEmail: jest.fn()
+}));
+
+jest.mock('../../src/models/Session', () => ({
+    findByToken: jest.fn()
 }));
 
 jest.mock('../../src/utils/response', () => ({
@@ -11,9 +20,16 @@ jest.mock('../../src/utils/response', () => ({
     forbidden: jest.fn()
 }));
 
-const { requireAuth, requireAdmin, getCurrentUser, attachUser } = require('../../src/middleware/auth');
+const {
+    resolvePrincipal,
+    requireAuth,
+    requireAdmin,
+    getCurrentUser,
+    attachUser
+} = require('../../src/middleware/auth');
 const response = require('../../src/utils/response');
 const User = require('../../src/models/User');
+const Session = require('../../src/models/Session');
 
 describe('Auth Middleware', () => {
     let mockRes, mockNext;
@@ -44,8 +60,26 @@ describe('Auth Middleware', () => {
             expect(User.findByEmail).not.toHaveBeenCalled();
         });
 
+        test('HARDENING: rejects adminAuthed session with no identity', () => {
+            // No userEmail and not legacy-admin: previously passed straight
+            // through without any database re-validation.
+            const req = {
+                session: {
+                    adminAuthed: true,
+                    userRole: 'admin',
+                    userId: 'u1',
+                    destroy: jest.fn((cb) => cb())
+                }
+            };
+            requireAuth(req, mockRes, mockNext);
+            expect(User.findByEmail).not.toHaveBeenCalled();
+            expect(req.session.destroy).toHaveBeenCalled();
+            expect(response.unauthorized).toHaveBeenCalledWith(mockRes, 'Login required');
+            expect(mockNext).not.toHaveBeenCalled();
+        });
+
         test('allows active user', () => {
-            User.findByEmail.mockReturnValue({ is_active: 1, role: 'admin' });
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'admin', email: 'a@b.com' });
             const req = {
                 session: { adminAuthed: true, userId: 'u1', userEmail: 'a@b.com', userRole: 'admin' }
             };
@@ -87,7 +121,7 @@ describe('Auth Middleware', () => {
         });
 
         test('syncs role changes without re-login', () => {
-            User.findByEmail.mockReturnValue({ is_active: 1, role: 'user' });
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'user', email: 'a@b.com' });
             const req = {
                 session: {
                     adminAuthed: true,
@@ -112,14 +146,47 @@ describe('Auth Middleware', () => {
         });
 
         test('rejects non-admin role', () => {
-            requireAdmin({ session: { adminAuthed: true, userRole: 'user' } }, mockRes, mockNext);
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'user', email: 'a@b.com' });
+            const req = {
+                session: { adminAuthed: true, userRole: 'user', userEmail: 'a@b.com', userId: 'u1' }
+            };
+            requireAdmin(req, mockRes, mockNext);
             expect(response.forbidden).toHaveBeenCalledWith(mockRes, 'Admin access required');
             expect(mockNext).not.toHaveBeenCalled();
         });
 
         test('allows admin role', () => {
-            requireAdmin({ session: { adminAuthed: true, userRole: 'admin' } }, mockRes, mockNext);
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'admin', email: 'a@b.com' });
+            const req = {
+                session: { adminAuthed: true, userRole: 'admin', userEmail: 'a@b.com', userId: 'u1' }
+            };
+            requireAdmin(req, mockRes, mockNext);
             expect(mockNext).toHaveBeenCalled();
+        });
+    });
+
+    describe('resolvePrincipal', () => {
+        test('returns null for an anonymous request', () => {
+            expect(resolvePrincipal({})).toBeNull();
+            expect(resolvePrincipal({ session: {} })).toBeNull();
+        });
+
+        test('resolves a session bearer token to its session', () => {
+            Session.findByToken.mockReturnValue({ id: 'sess-1', owner_email: 'o@b.com' });
+            const principal = resolvePrincipal({ headers: { authorization: 'Bearer tok-1' } });
+
+            expect(Session.findByToken).toHaveBeenCalledWith('tok-1');
+            expect(principal).toEqual({
+                email: 'o@b.com',
+                role: 'user',
+                sessionId: 'sess-1',
+                legacy: false
+            });
+        });
+
+        test('an unknown token resolves to null', () => {
+            Session.findByToken.mockReturnValue(null);
+            expect(resolvePrincipal({ headers: { authorization: 'Bearer nope' } })).toBeNull();
         });
     });
 
@@ -130,6 +197,7 @@ describe('Auth Middleware', () => {
         });
 
         test('getCurrentUser returns user info when authed', () => {
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'admin', email: 'a@b.com' });
             const info = getCurrentUser({
                 session: { adminAuthed: true, userEmail: 'a@b.com', userRole: 'admin', userId: 'u1' }
             });
@@ -137,7 +205,10 @@ describe('Auth Middleware', () => {
         });
 
         test('attachUser sets req.user and continues', () => {
-            const req = { session: { adminAuthed: true, userEmail: 'a@b.com', userRole: 'user', userId: 'u2' } };
+            User.findByEmail.mockReturnValue({ is_active: 1, role: 'user', email: 'a@b.com' });
+            const req = {
+                session: { adminAuthed: true, userEmail: 'a@b.com', userRole: 'user', userId: 'u2' }
+            };
             attachUser(req, mockRes, mockNext);
             expect(req.user).toEqual({ email: 'a@b.com', role: 'user', id: 'u2' });
             expect(mockNext).toHaveBeenCalled();

@@ -18,12 +18,10 @@
  * All business logic has been moved to src/ directory.
  */
 
-// Memory optimization for production environments
-if (process.env.NODE_ENV === 'production') {
-    if (!process.env.NODE_OPTIONS) {
-        process.env.NODE_OPTIONS = '--max-old-space-size=1024';
-    }
-}
+// NOTE: the heap limit is set where it actually takes effect — `node_args` and
+// `env.NODE_OPTIONS` in ecosystem.config.js (pm2), or on the node command line.
+// Assigning process.env.NODE_OPTIONS here cannot work: Node reads NODE_OPTIONS
+// only during startup, so the block that used to sit here was a no-op.
 
 require('dotenv').config();
 
@@ -325,6 +323,10 @@ wss.on('connection', (ws, req) => {
 
 // Broadcast to all authenticated WebSocket clients
 function broadcastToClients(data) {
+    // Every API request logs, so this is on a hot path. With no dashboard
+    // connected there is nothing to do — skip the stringify and the loop.
+    if (wsClients.size === 0) return;
+
     const message = JSON.stringify(data);
     for (const [client] of wsClients) {
         if (client.readyState === 1) {
@@ -474,10 +476,15 @@ app.get('/admin/dashboard.html', (req, res) => {
     res.sendFile(path.join(__dirname, 'admin', 'dashboard.html'));
 });
 
-// Serve remaining admin pages/assets with server-side auth for HTML pages
+// Serve remaining admin pages/assets with server-side auth for HTML pages.
+// Static assets are matched by an explicit PATH prefix rather than by file
+// extension: an extension-based allowlist silently makes any future file with a
+// matching suffix world-readable.
+const PUBLIC_ADMIN_ASSET_DIRS = ['/js/', '/css/', '/img/', '/images/', '/fonts/'];
+
 app.use('/admin', (req, res, next) => {
-    const isAsset = /\.(js|css|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot|map)$/i.test(req.path);
-    if (isAsset || req.path === '/login.html') return next();
+    const isPublicAsset = PUBLIC_ADMIN_ASSET_DIRS.some(dir => req.path.startsWith(dir));
+    if (isPublicAsset || req.path === '/login.html') return next();
     if (!req.session?.adminAuthed) {
         return res.redirect('/admin/login.html');
     }
@@ -485,21 +492,10 @@ app.use('/admin', (req, res, next) => {
 });
 app.use('/admin', express.static(path.join(__dirname, 'admin')));
 
-// Uploaded media: require a valid session or session bearer token
-app.use('/media', (req, res, next) => {
-    if (req.session?.adminAuthed) return next();
-    const authHeader = req.headers['authorization'] || '';
-    const token = authHeader.split(' ')[1];
-    if (token && Array.from(sessionTokens.values()).includes(token)) return next();
-    return response.error(res, 'Authentication required', 401);
-});
-app.use('/media', express.static(path.join(__dirname, 'media'), {
-    fallthrough: false,
-    maxAge: '1h',
-    setHeaders: (res) => {
-        res.setHeader('Content-Disposition', 'inline');
-    }
-}));
+// Media files (campaign uploads + auto-downloaded incoming WhatsApp media) are
+// served with PER-FILE authorisation. Ownership is recorded when a file is
+// written (see models/MediaObject) and enforced by src/routes/media.js.
+app.use('/media', require('./src/routes/media'));
 
 const saveLogToDisk = (logObject) => {
     // Push into the in-memory ring buffer and schedule one debounced flush.
@@ -510,6 +506,39 @@ const saveLogToDisk = (logObject) => {
     scheduleLogFlush();
 };
 
+// Log records are persisted to logs/system_logs.json AND broadcast to every
+// connected dashboard client, so credentials and PII must not reach them. This
+// runs at the single choke point every log call passes through, which covers
+// call sites that log a whole request body (e.g. `body: req.body`).
+const REDACT_KEYS = [
+    'password', 'token', 'secret', 'auth', 'key', 'cookie', 'session',
+    'access_token', 'credit_card', 'ssn',
+    // PII / message content
+    'email', 'phone', 'recipient', 'message', 'content', 'file', 'jid', 'number'
+];
+
+function redactForLog(value, depth = 0) {
+    if (value == null) return value;
+    if (typeof value === 'string') return value.length > 500 ? `${value.slice(0, 500)}…` : value;
+    if (typeof value !== 'object') return value;
+    if (depth > 3) return '[deep]';
+
+    if (Array.isArray(value)) {
+        return value.slice(0, 20).map(item => redactForLog(item, depth + 1));
+    }
+
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+        const lower = k.toLowerCase();
+        if (REDACT_KEYS.some(s => lower.includes(s))) {
+            out[k] = '[REDACTED]';
+        } else {
+            out[k] = redactForLog(v, depth + 1);
+        }
+    }
+    return out;
+}
+
 const log = (message, context, details, level) => {
     // Determine level if not provided (heuristic)
     if (!level) {
@@ -519,17 +548,20 @@ const log = (message, context, details, level) => {
         else level = 'INFO';
     }
 
+    // Redact before anything is written down or broadcast.
+    const safeDetails = redactForLog(details);
+
     const logObject = {
         type: 'log',
         timestamp: new Date().toISOString(),
         sessionId: context || 'SYSTEM',
         message: message,
         level: level,
-        details: details || null
+        details: safeDetails || null
     };
 
     // Print to console
-    console.log(`[${logObject.timestamp}] [${logObject.level}] [${logObject.sessionId}] ${message}`, details || '');
+    console.log(`[${logObject.timestamp}] [${logObject.level}] [${logObject.sessionId}] ${message}`, safeDetails || '');
 
     // Persist to disk for System Log History UI
     saveLogToDisk(logObject);
@@ -758,11 +790,24 @@ process.on('SIGINT', () => {
     }, 10000);
 });
 
-// Process resilience guards against intermittent Baileys/network disconnects
+// Process safety net.
+//
+// uncaughtException leaves the process in an undefined state: a synchronous
+// better-sqlite3 write may be half-applied, a WhatsApp socket may be mid-frame.
+// Continuing to serve requests after that risks returning silently wrong
+// results, so we exit and let pm2 restart (autorestart: true in
+// ecosystem.config.js). isShuttingDown guards a double exit.
 process.on('uncaughtException', (err) => {
-    console.error('[SYSTEM] Uncaught Exception:', err?.message || err);
+    console.error('[SYSTEM] Uncaught Exception, exiting for a clean restart:', err && err.stack ? err.stack : err);
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    // Give the logger a tick to flush, then exit non-zero so pm2 restarts us.
+    setTimeout(() => process.exit(1), 100);
 });
 
+// A rejected promise is not necessarily fatal (e.g. a failed webhook delivery),
+// so it is logged rather than treated as a crash. Anything truly fatal surfaces
+// through uncaughtException above.
 process.on('unhandledRejection', (reason) => {
     console.error('[SYSTEM] Unhandled Rejection:', reason?.message || reason);
 });

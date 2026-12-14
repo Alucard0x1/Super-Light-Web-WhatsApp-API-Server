@@ -128,11 +128,10 @@ class Campaign {
         }
 
         fieldsToUpdate.push('updated_at');
-        const setClause = fieldsToUpdate.map(f => `${f} = ?`).join(', ');
-        const values = fieldsToUpdate.slice(0, -1).map(f => updates[f]);
-        values.push("datetime('now')");
 
-        // Use raw SQL for datetime
+        // Only the named fields are bound as parameters; updated_at is set to
+        // datetime('now') literally. (This previously computed a setClause /
+        // values pair that was then thrown away and rebuilt below.)
         const sql = `UPDATE campaigns SET ${fieldsToUpdate.slice(0, -1).map(f => `${f} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`;
         const stmt = db.prepare(sql);
         stmt.run(...fieldsToUpdate.slice(0, -1).map(f => updates[f]), id);

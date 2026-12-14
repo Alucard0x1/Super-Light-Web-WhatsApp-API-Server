@@ -199,6 +199,29 @@ function initializeSchema() {
         ON chat_messages(session_id, remote_jid, timestamp)
     `);
 
+    // Media ownership registry. Every file written into media/ records who it
+    // belongs to, so GET /media/<name> can be authorised per file instead of
+    // letting any authenticated caller read any file by name.
+    //   owner_email : dashboard user that uploaded it, when known
+    //   session_id  : session that owns it (upload from a session token, or an
+    //                 incoming WhatsApp media download)
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS media_objects (
+            file_name TEXT PRIMARY KEY,
+            owner_email TEXT,
+            session_id TEXT,
+            source TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    `);
+
+    // Fallback ownership lookup for files written before media_objects existed:
+    // chat_messages already records '/media/<name>' alongside its session.
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_media_url
+        ON chat_messages(media_url)
+    `);
+
     // AI Settings table (for AI Chatbot Integration)
     db.exec(`
         CREATE TABLE IF NOT EXISTS ai_settings (
